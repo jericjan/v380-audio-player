@@ -106,6 +106,8 @@ class Camera:
         # 8khz sample rate
         packet_duration = samples_per_chunk / 8000.0
         py_ima = PyIma()
+        cycle_count = 0
+        start_time = time.time()
         while True:
             raw_bytes = wav.readframes(samples_per_chunk)
             if len(raw_bytes) < samples_per_chunk * 2:
@@ -121,7 +123,13 @@ class Camera:
                 else raw_payload
             )
             payloads.append(encrypted_payload)
-        self.logger.info(f"[*] Ready. Loaded {len(payloads)} chunks.")
+            cycle_count += 1
+        processing_time = time.time() - start_time
+        rate = cycle_count / processing_time
+        self.logger.info(
+            f"[*] Ready. Loaded {len(payloads)} chunks. "
+            f"({rate:.2f} chunks per second)"
+        )
         return payloads, packet_duration
 
     def play_audio(
@@ -217,7 +225,8 @@ class Camera:
             return
 
         self.logger.info(
-            f"[TX] Streaming Loop Started (Duration: {packet_duration}s per chunk)..."
+            f"[TX] Streaming Loop Started ({packet_duration}s per chunk "
+            f"/ {(1/packet_duration):.2f} chunks per sec)..."
         )
 
         start_time = time.time()
@@ -238,7 +247,6 @@ class Camera:
 
             total_packets_sent += 1
             audio_index = (audio_index + 1) % total_chunks
-
             target_time = start_time + (total_packets_sent * packet_duration)
             sleep_duration = target_time - time.time()
 
