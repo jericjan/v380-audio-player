@@ -205,8 +205,12 @@ class PyIma:
         Block is a string containing values from wavefile, network, etc.
         Returns a string containing packed compressed ima adpcm block.
         Only 1010 bytes size linear mono 16 bit fragment supported."""
-        if len(block) != 1010:
-            raise ValueError("Unsupported sample quantity in block. Should be 505.")
+        if len(block) > 1010:
+            raise ValueError(
+                "Unsupported sample quantity in block. Should be at most 505."
+            )
+        elif len(block) < 1010:
+            block = block.ljust(1010, b"\x00")
 
         result = self._calc_head(block[0:2])
 

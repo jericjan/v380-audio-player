@@ -110,12 +110,10 @@ class Camera:
         start_time = time.time()
         while True:
             raw_bytes = wav.readframes(samples_per_chunk)
-            if len(raw_bytes) < samples_per_chunk * 2:
+            if len(raw_bytes) == 0:
                 break
 
             raw_payload = py_ima.encode_block(raw_bytes)
-            if len(raw_payload) < 256:
-                raw_payload += b"\x00" * (256 - len(raw_payload))
 
             encrypted_payload = (
                 cipher.encrypt(raw_payload)
