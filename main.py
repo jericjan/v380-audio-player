@@ -92,6 +92,13 @@ class Camera:
             self.logger.info("Error: input.wav not found")
             return [], 0
 
+        if (
+            wav.getframerate() != 8000
+            or wav.getsampwidth() != 2
+            or wav.getnchannels() != 1
+        ):
+            raise ValueError("WAV file should be 8khz, 16-bit, Mono.")
+
         # we want 252 bytes of data, it's in 2-byte format,
         # and there's one extra byte for the predictor
         samples_per_chunk = 252 * 2 + 1
