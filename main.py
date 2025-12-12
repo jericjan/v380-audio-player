@@ -134,7 +134,8 @@ class Camera:
         self,
         cam_info: dict[str, Any],
         audio_file: Path,
-        socket_queue: queue.Queue[socket.socket],
+        socket_queue: Optional[queue.Queue[socket.socket]],
+        loop: bool = True
     ):
         cam_id = cam_info.get("cam_id")
         cam_ip_addr = cam_info.get("ip")
@@ -157,7 +158,8 @@ class Camera:
 
         self.logger.info("[1] Connecting to fetch Handle...")
         socket_1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        socket_queue.put(socket_1)
+        if socket_queue:
+            socket_queue.put(socket_1)
         try:
             socket_1.connect((cam_ip_addr, PORTNUM))
             socket_1.send(packet_gen.get_login())
@@ -197,7 +199,8 @@ class Camera:
 
         self.logger.info("[2] Connecting to Stream Audio...")
         socket_2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        socket_queue.put(socket_2)
+        if socket_queue:
+            socket_queue.put(socket_2)
         socket_2.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
         try:
@@ -245,6 +248,10 @@ class Camera:
 
             total_packets_sent += 1
             audio_index = (audio_index + 1) % total_chunks
+            if audio_index == 0 and not loop:
+                self.logger.info("Finished playing")
+                socket_2.close()
+                break
             target_time = start_time + (total_packets_sent * packet_duration)
             sleep_duration = target_time - time.time()
 
