@@ -12,7 +12,7 @@ Make sure you have Python 3.9 and [uv](https://github.com/astral-sh/uv) installe
 3. Run `uv run main.py` to install dependencies (if missing) and run the program
 
 # Usage
-- Place your audio files in a subfolder called `audio`. It should be in 8khz Mono WAV format.
+- Place your audio files in a subfolder called `audio`. It should be in 16-bit 8khz Mono WAV format. If you have ffmpeg, you can convert it with `ffmpeg -i in.mp3 -ac 1 -ar 8000 -sample_fmt s16 out.wav`
 - Create a file `data.yaml` and populate it with your camera data. You can refer to `data.EXAMPLE.yaml` for the format.
 - Run the program. You can select multiple cameras, and select an audio file to play.
 
