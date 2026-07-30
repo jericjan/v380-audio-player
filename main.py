@@ -27,14 +27,14 @@ MAGIC_2 = 0x82800DF0
 logger = logging.getLogger("cams")
 logger.setLevel(logging.DEBUG)
 
-fh = logging.FileHandler('debug.log')
+fh = logging.FileHandler("debug.log")
 fh.setLevel(logging.DEBUG)
 
 ch = logging.StreamHandler()
 ch.setLevel(logging.INFO)
 
-ch.setFormatter(logging.Formatter('[%(name)s]: %(message)s'))
-fh.setFormatter(logging.Formatter('%(name)s:%(levelname)s: %(message)s'))
+ch.setFormatter(logging.Formatter("[%(name)s]: %(message)s"))
+fh.setFormatter(logging.Formatter("%(name)s:%(levelname)s: %(message)s"))
 
 logger.addHandler(ch)  # type: ignore
 logger.addHandler(fh)  # type: ignore
@@ -45,6 +45,7 @@ class Camera:
         self.connection_alive = True
         self.name = name
         self.logger = logging.getLogger(f"cams.{name}")
+        self.packet_queue: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=200)
 
     def generate_magic_key(self, handle_bytes: bytes):
         # pad to 16-bytes
@@ -74,68 +75,99 @@ class Camera:
                     self.connection_alive = False
                     break
             except Exception:
+                self.connection_alive = False
                 break
 
-    def precompute_payloads(
-        self, wav_path: str, cipher: Optional["EcbMode"], encrypt: bool = True
-    ) -> tuple[list[bytes], float]:
+    def _producer_thread(
+        self, wav_path: str, cipher: Optional["EcbMode"], encrypt: bool, loop: bool
+    ):
         """
-        Reads WAV, Encodes to ADPCM, Swaps Nibbles, Adds Internal Header, and Encrypts.
-        Returns a list of ENCRYPTED PAYLOADS (excluding the transport header).
+        Producer Thread: Reads WAV, encodes, encrypts, and puts payloads on the queue.
         """
-        self.logger.info("[*] Pre-computing and encrypting audio...")
-        payloads: list[bytes] = []
+        self.logger.info("[*] Producer thread started.")
+        try:
+            with wave.open(wav_path, "rb") as wav:
+                if not (
+                    wav.getframerate() == 8000
+                    and wav.getsampwidth() == 2
+                    and wav.getnchannels() == 1
+                ):
+                    raise ValueError("WAV file must be 8khz, 16-bit, Mono.")
+
+                samples_per_chunk = 252 * 2 + 1
+                py_ima = PyIma()
+
+                while self.connection_alive:
+                    raw_bytes = wav.readframes(samples_per_chunk)
+                    if len(raw_bytes) == 0:
+                        if not loop:
+                            self.logger.info("End of file. Producer stopping.")
+                            self.packet_queue.put(None)
+                            break
+                        self.logger.info("Audio source looping...")
+                        wav.rewind()
+                        py_ima.reset_state()
+                        continue
+
+                    raw_payload = py_ima.encode_block(raw_bytes)
+
+                    encrypted_payload = (
+                        cipher.encrypt(raw_payload)
+                        if encrypt and cipher
+                        else raw_payload
+                    )
+
+                    self.packet_queue.put(encrypted_payload)
+
+        except Exception as e:
+            self.logger.error(f"Producer thread failed: {e}")
+            self.packet_queue.put(None)
+
+    def _consumer_thread(
+        self, sock: socket.socket, packet_gen: PacketGen, packet_duration: float
+    ):
+        """
+        Consumer Thread: Pulls pre-made payloads from the queue and sends them.
+        """
+        self.logger.info("[*] Consumer thread started. Streaming...")
+        start_time = time.time()
+        total_packets_sent = 0
 
         try:
-            wav = wave.open(wav_path, "rb")
-        except Exception:
-            self.logger.info("Error: input.wav not found")
-            return [], 0
+            while self.connection_alive:
+                encrypted_payload = self.packet_queue.get(timeout=10)
 
-        if (
-            wav.getframerate() != 8000
-            or wav.getsampwidth() != 2
-            or wav.getnchannels() != 1
-        ):
-            raise ValueError("WAV file should be 8khz, 16-bit, Mono.")
+                if encrypted_payload is None:
+                    self.logger.info("Consumer received stop signal from producer.")
+                    break
 
-        # we want 252 bytes of data, it's in 2-byte format,
-        # and there's one extra byte for the predictor
-        samples_per_chunk = 252 * 2 + 1
+                header = packet_gen.get_audio_payload_header(total_packets_sent)
+                packet = header + encrypted_payload
 
-        # 8khz sample rate
-        packet_duration = samples_per_chunk / 8000.0
-        py_ima = PyIma()
-        cycle_count = 0
-        start_time = time.time()
-        while True:
-            raw_bytes = wav.readframes(samples_per_chunk)
-            if len(raw_bytes) == 0:
-                break
+                sock.sendall(packet)
 
-            raw_payload = py_ima.encode_block(raw_bytes)
+                total_packets_sent += 1
 
-            encrypted_payload = (
-                cipher.encrypt(raw_payload)
-                if encrypt and cipher is not None
-                else raw_payload
+                target_time = start_time + (total_packets_sent * packet_duration)
+                sleep_duration = target_time - time.time()
+                if sleep_duration > 0:
+                    time.sleep(sleep_duration)
+
+        except queue.Empty:
+            self.logger.warning(
+                "[!] Consumer timed out: Producer is not generating packets."
             )
-            payloads.append(encrypted_payload)
-            cycle_count += 1
-        processing_time = time.time() - start_time
-        rate = cycle_count / processing_time
-        self.logger.info(
-            f"[*] Ready. Loaded {len(payloads)} chunks. "
-            f"({rate:.2f} chunks per second)"
-        )
-        return payloads, packet_duration
+        except Exception as e:
+            self.logger.error(f"[!] Consumer thread error: {e}")
+        finally:
+            self.connection_alive = False
 
     def play_audio(
         self,
         cam_info: dict[str, Any],
         audio_file: Path,
         socket_queue: Optional[queue.Queue[socket.socket]],
-        loop: bool = True
+        loop: bool = True,
     ):
         cam_id = cam_info.get("cam_id")
         cam_ip_addr = cam_info.get("ip")
@@ -176,12 +208,9 @@ class Camera:
         handle_id_bytes = response[13:17]
         version = response[12]
         self.logger.info(f"CAMERA VERSION: {version}")
-        # From HSLiveDataV2Transmitter::updateAesKey
         encrypt_data = True if version > 30 else False
-
         self.logger.info(f"Handle: {handle_id_bytes.hex()}")
 
-        aes_key = None
         cipher = None
         if encrypt_data:
             aes_key = self.generate_magic_key(handle_id_bytes)
@@ -189,13 +218,13 @@ class Camera:
             cipher = AES.new(  # pyright: ignore[reportUnknownMemberType]
                 aes_key, AES.MODE_ECB
             )
-        encrypted_chunks, packet_duration = self.precompute_payloads(
-            str(audio_file.resolve()), cipher, encrypt=encrypt_data
-        )
 
-        if not encrypted_chunks:
-            self.logger.info("No audio packets generated.")
-            return
+        producer_thread = threading.Thread(
+            target=self._producer_thread,
+            args=(str(audio_file.resolve()), cipher, encrypt_data, loop),
+            daemon=True,
+        )
+        producer_thread.start()
 
         self.logger.info("[2] Connecting to Stream Audio...")
         socket_2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -207,6 +236,7 @@ class Camera:
             socket_2.connect((cam_ip_addr, PORTNUM))
         except Exception as e:
             self.logger.info(f"Stream connect failed: {e}")
+            self.connection_alive = False
             return
 
         threading.Thread(
@@ -214,51 +244,32 @@ class Camera:
         ).start()
 
         handshake = packet_gen.get_audio_handshake(handle_id_bytes)
-        handshake[8:12] = handle_id_bytes
-
         self.logger.info("[>] Sending Audio Handshake...")
         socket_2.send(handshake)
-
         time.sleep(0.5)
 
         if not self.connection_alive:
             self.logger.info("[!] Camera rejected handshake.")
             return
 
-        self.logger.info(
-            f"[TX] Streaming Loop Started ({packet_duration}s per chunk "
-            f"/ {(1/packet_duration):.2f} chunks per sec)..."
+        packet_duration = (252 * 2 + 1) / 8000.0
+        consumer_thread = threading.Thread(
+            target=self._consumer_thread,
+            args=(socket_2, packet_gen, packet_duration),
+            daemon=True,
         )
+        consumer_thread.start()
 
-        start_time = time.time()
-
-        total_packets_sent = 0
-        audio_index = 0
-        total_chunks = len(encrypted_chunks)
-
-        while self.connection_alive:
-            current_payload = encrypted_chunks[audio_index]
-
-            header = packet_gen.get_audio_payload_header(total_packets_sent)
-
-            # 16-byte header + 256-byte data = 272-byte payload
-            packet = header + current_payload
-
-            socket_2.send(packet)
-
-            total_packets_sent += 1
-            audio_index = (audio_index + 1) % total_chunks
-            if audio_index == 0 and not loop:
-                self.logger.info("Finished playing")
+        try:
+            producer_thread.join()
+            consumer_thread.join()
+        except KeyboardInterrupt:
+            self.logger.info("\nStopping stream...")
+        finally:
+            self.connection_alive = False
+            if not getattr(socket_2, "_closed", False):
                 socket_2.close()
-                break
-            target_time = start_time + (total_packets_sent * packet_duration)
-            sleep_duration = target_time - time.time()
-
-            if sleep_duration > 0:
-                time.sleep(sleep_duration)
-            else:
-                pass
+            self.logger.info(f"Stream for {self.name} stopped.")
 
 
 def thread_wrapper(

@@ -200,6 +200,10 @@ class PyIma:
         head += struct.pack("B", 0x00)  # Always 0
         return head
 
+    def reset_state(self):
+        self._encoder_index = 0
+        self._encoder_predicted = 0
+
     def encode_block(self, block: bytes):
         """Encode linear pcm fragment to compressed ima adpcm block.
         Block is a string containing values from wavefile, network, etc.
