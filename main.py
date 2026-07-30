@@ -40,6 +40,7 @@ fh.setFormatter(logging.Formatter("%(name)s:%(levelname)s: %(message)s"))
 logger.addHandler(ch)  # type: ignore
 logger.addHandler(fh)  # type: ignore
 
+yaml_lock = threading.Lock()
 
 class Camera:
     def __init__(self, name: str):
@@ -163,6 +164,22 @@ class Camera:
         finally:
             self.connection_alive = False
 
+    def _resolve_and_update_ip(self, cam_ip_addr: Optional[str], saved_mac_addr: str, cam_info: dict[str, Any]) -> Optional[str]:
+        subnet = f"{'.'.join(cam_ip_addr.split('.')[:3])}.0/24" if cam_ip_addr else "192.168.1.0/24"
+        scan_network(subnet)
+        new_ip_addr = get_ip_from_mac(saved_mac_addr)
+        if new_ip_addr:
+            self.logger.info(f"{cam_ip_addr} -> {new_ip_addr}")
+            cam_info["ip"] = new_ip_addr
+            with yaml_lock:
+                st = Storage()
+                data = st.load()
+                if self.name in data:
+                    data[self.name]["ip"] = new_ip_addr
+                    st.save(data)
+            return new_ip_addr
+        return None
+
     def play_audio(
         self,
         cam_info: dict[str, Any],
@@ -198,25 +215,15 @@ class Camera:
                 curr_mac_addr = get_mac_from_ip(cam_ip_addr)
                 if curr_mac_addr != saved_mac_addr:
                     self.logger.info(f"[!] MAC address of cam {self.name} has changed.")
-                    subnet = f"{'.'.join(cam_ip_addr.split('.')[:3])}.0/24"
-                    scan_network(subnet)
-                    new_ip_addr = get_ip_from_mac(saved_mac_addr)
-                    if new_ip_addr:
-                        self.logger.info(f"{cam_ip_addr} -> {new_ip_addr}")
-                        cam_ip_addr = new_ip_addr
-                    else:
+                    cam_ip_addr = self._resolve_and_update_ip(cam_ip_addr, saved_mac_addr, cam_info)
+                    if not cam_ip_addr:
                         self.logger.info(f"Could not resolve new IP for {saved_mac_addr}.")
                         return
         else:
             if saved_mac_addr:
                 self.logger.info(f"[!] Camera {self.name} is offline. Scanning for MAC...")
-                subnet = f"{'.'.join(cam_ip_addr.split('.')[:3])}.0/24" if cam_ip_addr else "192.168.1.0/24"
-                scan_network(subnet)
-                new_ip_addr = get_ip_from_mac(saved_mac_addr)
-                if new_ip_addr:
-                    self.logger.info(f"{cam_ip_addr} -> {new_ip_addr}")
-                    cam_ip_addr = new_ip_addr
-                else:
+                cam_ip_addr = self._resolve_and_update_ip(cam_ip_addr, saved_mac_addr, cam_info)
+                if not cam_ip_addr:
                     self.logger.info(f"[!] Camera {self.name} is offline and could not be found via MAC.")
                     return
             else:

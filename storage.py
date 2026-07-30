@@ -1,5 +1,5 @@
 from pathlib import Path
-from yaml import safe_load
+from yaml import safe_load, safe_dump
 
 
 class Storage:
@@ -11,6 +11,10 @@ class Storage:
         with self.file.open(encoding="utf-8") as f:
             data = safe_load(f)
         return data
+
+    def save(self, data):
+        with self.file.open("w", encoding="utf-8") as f:
+            safe_dump(data, f)
 
 
 if __name__ == "__main__":
