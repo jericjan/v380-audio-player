@@ -2332,7 +2332,7 @@ wheels = [
 
 [[package]]
 name = "v380-reverse-engineering"
-version = "0.1.0"
+version = "0.2.0"
 source = { virtual = "." }
 dependencies = [
     { name = "black", version = "25.11.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.10'" },
