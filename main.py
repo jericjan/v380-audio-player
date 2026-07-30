@@ -14,6 +14,7 @@ from questionary import Choice, checkbox, select
 from hex import PacketGen
 from pyima import PyIma
 from storage import Storage
+from mac_ip_resolver import get_ip_from_mac, get_mac_from_ip, ping_ip, scan_network
 
 if TYPE_CHECKING:
     from Crypto.Cipher._mode_ecb import EcbMode
@@ -171,20 +172,56 @@ class Camera:
     ):
         cam_id = cam_info.get("cam_id")
         cam_ip_addr = cam_info.get("ip")
+        saved_mac_addr = cam_info.get("mac")
         user = cam_info.get("user")
         passwd = cam_info.get("pass")
 
         if cam_id is None:
             raise ValueError("One of the cameras is missing 'cam_id'")
 
-        if cam_ip_addr is None:
-            raise ValueError("One of the cameras is missing 'ip'")
+        if cam_ip_addr is None and saved_mac_addr is None:
+            raise ValueError("One of the cameras is missing 'ip' and 'mac'. You need at least one.")
 
         if user is None:
             raise ValueError("One of the cameras is missing 'user'")
 
         if passwd is None:
             raise ValueError("One of the cameras is missing 'pass'")
+
+        is_online = False
+        if cam_ip_addr:
+            self.logger.info(f"Pinging {cam_ip_addr}...")
+            is_online = ping_ip(cam_ip_addr)
+            
+        if is_online:
+            if saved_mac_addr:
+                curr_mac_addr = get_mac_from_ip(cam_ip_addr)
+                if curr_mac_addr != saved_mac_addr:
+                    self.logger.info(f"[!] MAC address of cam {self.name} has changed.")
+                    subnet = f"{'.'.join(cam_ip_addr.split('.')[:3])}.0/24"
+                    scan_network(subnet)
+                    new_ip_addr = get_ip_from_mac(saved_mac_addr)
+                    if new_ip_addr:
+                        self.logger.info(f"{cam_ip_addr} -> {new_ip_addr}")
+                        cam_ip_addr = new_ip_addr
+                    else:
+                        self.logger.info(f"Could not resolve new IP for {saved_mac_addr}.")
+                        return
+        else:
+            if saved_mac_addr:
+                self.logger.info(f"[!] Camera {self.name} is offline. Scanning for MAC...")
+                subnet = f"{'.'.join(cam_ip_addr.split('.')[:3])}.0/24" if cam_ip_addr else "192.168.1.0/24"
+                scan_network(subnet)
+                new_ip_addr = get_ip_from_mac(saved_mac_addr)
+                if new_ip_addr:
+                    self.logger.info(f"{cam_ip_addr} -> {new_ip_addr}")
+                    cam_ip_addr = new_ip_addr
+                else:
+                    self.logger.info(f"[!] Camera {self.name} is offline and could not be found via MAC.")
+                    return
+            else:
+                self.logger.info(f"[!] Camera {self.name} is offline and has no MAC address saved.")
+                return
 
         packet_gen = PacketGen(cam_id, user, passwd)
 
