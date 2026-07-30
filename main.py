@@ -1,3 +1,4 @@
+import argparse
 import logging
 import queue
 import socket
@@ -41,6 +42,7 @@ logger.addHandler(ch)  # type: ignore
 logger.addHandler(fh)  # type: ignore
 
 yaml_lock = threading.Lock()
+active_cameras = {}
 
 class Camera:
     def __init__(self, name: str):
@@ -60,6 +62,13 @@ class Camera:
         key[12:16] = struct.pack("<I", MAGIC_2)
 
         return bytes(key)
+
+    def stop(self):
+        self.connection_alive = False
+        try:
+            self.packet_queue.put_nowait(None)
+        except queue.Full:
+            pass
 
     def _receive_socket(self, sock: socket.socket):
         data = sock.recv(1024)
@@ -330,6 +339,15 @@ def thread_wrapper(
 
 
 def main():
+    parser = argparse.ArgumentParser(description="V380 Camera Audio Player")
+    parser.add_argument("-s", "--server", action="store_true", help="Run as FastAPI server")
+    args = parser.parse_args()
+
+    if args.server:
+        import uvicorn
+        uvicorn.run(app, host="0.0.0.0", port=8169)
+        return
+
     storage = Storage()
     cams = storage.load()
     if cams is None:
@@ -397,6 +415,72 @@ def main():
                 socket_closed += 1
         print(f"{socket_closed} sockets closed!")
 
+from fastapi import FastAPI, HTTPException
+app = FastAPI()
+
+@app.api_route("/play", methods=["GET", "POST"])
+def play_audio_api(camera: str, audio: str):
+    storage = Storage()
+    cams = storage.load()
+    if not cams:
+        raise HTTPException(status_code=400, detail="data.yaml is empty")
+
+    audio_path = Path("audio") / audio
+    if not audio_path.exists():
+        raise HTTPException(status_code=404, detail="Audio file not found")
+
+    cam_names = [c.strip() for c in camera.split(",")]
+    started = []
+    
+    for cam_name in cam_names:
+        if cam_name not in cams:
+            continue
+            
+        if cam_name in active_cameras:
+            active_cameras[cam_name].stop()
+            
+        cam_info = cams[cam_name]
+        cam_obj = Camera(cam_name)
+        active_cameras[cam_name] = cam_obj
+        
+        t = threading.Thread(
+            target=cam_obj.play_audio,
+            args=(cam_info, audio_path, None),
+            daemon=True
+        )
+        t.start()
+        started.append(cam_name)
+        
+    return {"status": "started", "cameras": started}
+
+@app.api_route("/stop", methods=["GET", "POST"])
+def stop_audio_api(camera: str):
+    cam_names = [c.strip() for c in camera.split(",")]
+    stopped = []
+    for cam_name in cam_names:
+        if cam_name in active_cameras:
+            active_cameras[cam_name].stop()
+            del active_cameras[cam_name]
+            stopped.append(cam_name)
+    return {"status": "stopped", "cameras": stopped}
+
+@app.get("/list")
+def list_cameras_api():
+    storage = Storage()
+    cams = storage.load() or {}
+    
+    result = {}
+    for cam_name in cams:
+        is_playing = False
+        if cam_name in active_cameras:
+            if active_cameras[cam_name].connection_alive:
+                is_playing = True
+            else:
+                del active_cameras[cam_name]
+                
+        result[cam_name] = {"playing": is_playing}
+        
+    return result
 
 if __name__ == "__main__":
     main()
