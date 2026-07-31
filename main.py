@@ -6,16 +6,19 @@ import struct
 import threading
 import time
 import wave
+from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 
 from Crypto.Cipher import AES
 from questionary import Choice, checkbox, select
 
 from hex import PacketGen
+from mac_ip_resolver import (get_ip_from_mac, get_mac_from_ip, ping_ip,
+                             scan_network)
+from morse import text_to_morse_audio
 from pyima import PyIma
 from storage import Storage
-from mac_ip_resolver import get_ip_from_mac, get_mac_from_ip, ping_ip, scan_network
 
 if TYPE_CHECKING:
     from Crypto.Cipher._mode_ecb import EcbMode
@@ -43,6 +46,7 @@ logger.addHandler(fh)  # type: ignore
 
 yaml_lock = threading.Lock()
 active_cameras = {}
+
 
 class Camera:
     def __init__(self, name: str):
@@ -173,8 +177,14 @@ class Camera:
         finally:
             self.connection_alive = False
 
-    def _resolve_and_update_ip(self, cam_ip_addr: Optional[str], saved_mac_addr: str, cam_info: dict[str, Any]) -> Optional[str]:
-        subnet = f"{'.'.join(cam_ip_addr.split('.')[:3])}.0/24" if cam_ip_addr else "192.168.1.0/24"
+    def _resolve_and_update_ip(
+        self, cam_ip_addr: Optional[str], saved_mac_addr: str, cam_info: dict[str, Any]
+    ) -> Optional[str]:
+        subnet = (
+            f"{'.'.join(cam_ip_addr.split('.')[:3])}.0/24"
+            if cam_ip_addr
+            else "192.168.1.0/24"
+        )
         scan_network(subnet)
         new_ip_addr = get_ip_from_mac(saved_mac_addr)
         if new_ip_addr:
@@ -192,7 +202,7 @@ class Camera:
     def play_audio(
         self,
         cam_info: dict[str, Any],
-        audio_file: Path,
+        audio_file: Union[Path, BytesIO],
         socket_queue: Optional[queue.Queue[socket.socket]],
         loop: bool = True,
     ):
@@ -206,7 +216,9 @@ class Camera:
             raise ValueError("One of the cameras is missing 'cam_id'")
 
         if cam_ip_addr is None and saved_mac_addr is None:
-            raise ValueError("One of the cameras is missing 'ip' and 'mac'. You need at least one.")
+            raise ValueError(
+                "One of the cameras is missing 'ip' and 'mac'. You need at least one."
+            )
 
         if user is None:
             raise ValueError("One of the cameras is missing 'user'")
@@ -218,25 +230,37 @@ class Camera:
         if cam_ip_addr:
             self.logger.info(f"Pinging {cam_ip_addr}...")
             is_online = ping_ip(cam_ip_addr)
-            
+
         if is_online:
             if saved_mac_addr:
                 curr_mac_addr = get_mac_from_ip(cam_ip_addr)
                 if curr_mac_addr != saved_mac_addr:
                     self.logger.info(f"[!] MAC address of cam {self.name} has changed.")
-                    cam_ip_addr = self._resolve_and_update_ip(cam_ip_addr, saved_mac_addr, cam_info)
+                    cam_ip_addr = self._resolve_and_update_ip(
+                        cam_ip_addr, saved_mac_addr, cam_info
+                    )
                     if not cam_ip_addr:
-                        self.logger.info(f"Could not resolve new IP for {saved_mac_addr}.")
+                        self.logger.info(
+                            f"Could not resolve new IP for {saved_mac_addr}."
+                        )
                         return
         else:
             if saved_mac_addr:
-                self.logger.info(f"[!] Camera {self.name} is offline. Scanning for MAC...")
-                cam_ip_addr = self._resolve_and_update_ip(cam_ip_addr, saved_mac_addr, cam_info)
+                self.logger.info(
+                    f"[!] Camera {self.name} is offline. Scanning for MAC..."
+                )
+                cam_ip_addr = self._resolve_and_update_ip(
+                    cam_ip_addr, saved_mac_addr, cam_info
+                )
                 if not cam_ip_addr:
-                    self.logger.info(f"[!] Camera {self.name} is offline and could not be found via MAC.")
+                    self.logger.info(
+                        f"[!] Camera {self.name} is offline and could not be found via MAC."
+                    )
                     return
             else:
-                self.logger.info(f"[!] Camera {self.name} is offline and has no MAC address saved.")
+                self.logger.info(
+                    f"[!] Camera {self.name} is offline and has no MAC address saved."
+                )
                 return
 
         packet_gen = PacketGen(cam_id, user, passwd)
@@ -272,9 +296,10 @@ class Camera:
                 aes_key, AES.MODE_ECB
             )
 
+        audio_input = str(audio_file.resolve()) if isinstance(audio_file, Path) else audio_file
         producer_thread = threading.Thread(
             target=self._producer_thread,
-            args=(str(audio_file.resolve()), cipher, encrypt_data, loop),
+            args=(audio_input, cipher, encrypt_data, loop),
             daemon=True,
         )
         producer_thread.start()
@@ -340,11 +365,14 @@ def thread_wrapper(
 
 def main():
     parser = argparse.ArgumentParser(description="V380 Camera Audio Player")
-    parser.add_argument("-s", "--server", action="store_true", help="Run as FastAPI server")
+    parser.add_argument(
+        "-s", "--server", action="store_true", help="Run as FastAPI server"
+    )
     args = parser.parse_args()
 
     if args.server:
         import uvicorn
+
         uvicorn.run(app, host="0.0.0.0", port=8169)
         return
 
@@ -415,43 +443,48 @@ def main():
                 socket_closed += 1
         print(f"{socket_closed} sockets closed!")
 
+
 from fastapi import FastAPI, HTTPException
+
 app = FastAPI()
 
+
 @app.api_route("/play", methods=["GET", "POST"])
-def play_audio_api(camera: str, audio: str):
+def play_audio_api(camera: str, audio: Optional[str] = None, tts: Optional[str] = None):
     storage = Storage()
     cams = storage.load()
     if not cams:
         raise HTTPException(status_code=400, detail="data.yaml is empty")
 
-    audio_path = Path("audio") / audio
-    if not audio_path.exists():
-        raise HTTPException(status_code=404, detail="Audio file not found")
+    if audio:
+        audio_path = Path("audio") / audio
+        if not audio_path.exists() and tts is None:
+            raise HTTPException(status_code=404, detail="Audio file not found, TTS message also missing")        
+    if tts:
+        audio_path = text_to_morse_audio(tts)
 
     cam_names = [c.strip() for c in camera.split(",")]
     started = []
-    
+
     for cam_name in cam_names:
         if cam_name not in cams:
             continue
-            
+
         if cam_name in active_cameras:
             active_cameras[cam_name].stop()
-            
+
         cam_info = cams[cam_name]
         cam_obj = Camera(cam_name)
         active_cameras[cam_name] = cam_obj
-        
+
         t = threading.Thread(
-            target=cam_obj.play_audio,
-            args=(cam_info, audio_path, None),
-            daemon=True
+            target=cam_obj.play_audio, args=(cam_info, audio_path, None), daemon=True
         )
         t.start()
         started.append(cam_name)
-        
+
     return {"status": "started", "cameras": started}
+
 
 @app.api_route("/stop", methods=["GET", "POST"])
 def stop_audio_api(camera: str):
@@ -464,11 +497,12 @@ def stop_audio_api(camera: str):
             stopped.append(cam_name)
     return {"status": "stopped", "cameras": stopped}
 
+
 @app.get("/list")
 def list_cameras_api():
     storage = Storage()
     cams = storage.load() or {}
-    
+
     result = {}
     for cam_name in cams:
         is_playing = False
@@ -477,10 +511,11 @@ def list_cameras_api():
                 is_playing = True
             else:
                 del active_cameras[cam_name]
-                
+
         result[cam_name] = {"playing": is_playing}
-        
+
     return result
+
 
 if __name__ == "__main__":
     main()
